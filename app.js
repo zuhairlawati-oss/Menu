@@ -18,7 +18,7 @@
   const db = () => dbp ||= new Promise((ok, no) => { const r = indexedDB.open('family-menu', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
   const put = async (k, v) => { const d = await db(); return new Promise((ok, no) => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = ok; t.onerror = t.onabort = () => no(t.error); }); };
   const get = async k => { const d = await db(); return new Promise((ok, no) => { const r = d.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }); };
-  const save = async withPics => { try { await put('state', S); if (withPics) await put('pics', pics); canSave = true; } catch { canSave = false; toast('This phone did not save the change. Make a backup.'); } };
+  const save = async withPics => { try { await put('state', S); if (withPics) await put('pics', pics); await touch(withPics); canSave = true; } catch { canSave = false; toast('This phone did not save the change. Make a backup.'); } };
   const keepUi = () => put('ui', { ...ui, at: Date.now() }).catch(() => { });
 
   let tt; const toast = m => { const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(tt); tt = setTimeout(() => t.classList.remove('on'), 2600); };
@@ -100,6 +100,7 @@
     welcome: () => `<div class="fb">${plate(HERO)}<h1>What to cook</h1><p>Pick who is eating, choose one of three dishes, and send the message to the kitchen.</p>
       <label class="go">Open my family file${FILE}</label>
       <p class="soft small">Your family's names and dishes come from this file and stay on this phone.</p>
+      <button class="link" data-a="online">Open my online copy</button>
       <button class="link" data-a="blank">Start with empty lists</button></div>`,
 
     home() {
@@ -107,7 +108,7 @@
       const top = h => nav('home') + head(h, '', HERO), days = seg('day', [[today(), 'Today'], [E.addDays(today(), 1), 'Tomorrow'], ['more', 'More days']], ui.date), pl = !rest && planOf(slotOf());
       if (rest) return top('Nothing to cook') + days + `<p class="mt">${esc(dayName(ui.date))} is a day off from planning.</p><div class="foot"><button class="link" data-a="anyway">Plan a meal anyway</button></div>`;
       if (!S.people.length) return top('Who is eating?') + `<p>Add the people who eat with you first.</p><div class="foot"><button class="go" data-a="nav" data-v="lists">Add people</button></div>`;
-      return top('Plan a meal') + `${sec('When', days + seg('meal', [['lunch', 'Lunch'], ['dinner', 'Dinner']], ui.meal))}
+      return top('Plan a meal') + cloudBox() + `${sec('When', days + seg('meal', [['lunch', 'Lunch'], ['dinner', 'Dinner']], ui.meal))}
         ${sec('Who is eating', whoList())}
         ${sec('', sw('mutton', S.settings.mutton, 'We have meat', 'Beef or mutton. Off means chicken only.'))}
         <div class="bar">${pl ? `<p class="center">Planned: <b>${esc(E.list(Object.values(pl.picks).map(i => dish(i)?.name).filter(Boolean)))}</b>. <button class="link" data-a="notfixed">Choose something else</button></p>` : fix ? `<p class="center">${esc(dayName(ui.date))} ${ui.meal} is <b>${esc(fix.name)}</b>. <button class="link" data-a="notfixed">Choose something else</button></p>` : ''}
@@ -178,8 +179,9 @@
       if (t === 'maids') b = `<div class="rows">${S.maids.map(m => row('maidedit', m.id, m.name, '', m.keto ? tag('Cooks keto') : '')).join('')}</div><div class="foot"><button class="pill" data-a="maidedit" data-v="">Add a maid</button></div>`;
       if (t === 'dishes') b = `<div class="stack"><button class="go" data-a="dishedit" data-v="">Add a recipe</button>${seg('arch', [['', 'In use'], ['1', 'Archive']], arch ? '1' : '')}<input type="search" id="q" placeholder="Find a dish" aria-label="Find a dish" value="${esc(ui.q || '')}" autocomplete="off"><div class="rows" id="dl">${dishRows()}</div></div>`;
       if (t === 'more') b = `<div class="stack"><label class="time"><span>Lunch ready by</span><input type="time" id="lunchTime" value="${esc(S.settings.lunchTime)}"></label><label class="time"><span>Dinner ready by</span><input type="time" id="dinnerTime" value="${esc(S.settings.dinnerTime)}"></label>
-        ${learnedCard()}<h2>Backup</h2><p class="soft">Everything is saved only on this phone. Save a backup now and then, so nothing is lost if you change phones.</p>
-        <button class="go" data-a="export">Save a backup</button><label class="pill">Open a backup or family file${FILE}</label>
+        ${learnedCard()}<h2>Save online</h2>${cloud ? cloudBox(true) : '<p class="soft">Saves every change to your own Google Drive, so nothing is lost if you change phones.</p><button class="go" data-a="online">Save online</button>'}
+        <h2>Backup file</h2><p class="soft">${cloud ? 'Not needed while saving online works.' : 'Everything is saved only on this phone. Save a backup now and then.'}</p>
+        <button class="pill" data-a="export">Save a backup</button><label class="pill">Open a backup or family file${FILE}</label>
         ${S.settings.lastBackup ? `<p class="soft small center">Last backup: ${dayLabel(S.settings.lastBackup)}</p>` : ''}</div>`;
       return nav('lists') + head('Your lists') + `<div class="stack">${seg('tab', tabs, t)}${b}</div>`;
     },
@@ -298,6 +300,42 @@
     try { if (navigator.canShare?.({ files: [file] }) && matchMedia('(pointer:coarse)').matches) { await navigator.share({ files: [file] }); render(); return; } } catch (e) { if (e.name === 'AbortError') return; }
     const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5e3); render();
   }
+  // ---------- online copy: a script in the family's own Google Drive (online-copy/Code.gs). Its link is a password, so it is never in this code or in a backup file. ----------
+  let cloud, sending, joining, ct;
+  const LINK = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
+  const ask = async (url, q) => { const j = await (await fetch(url, { method: 'POST', body: JSON.stringify(q), signal: AbortSignal.timeout(12e4) })).json(); if (!j.ok && !j.other) throw Error(j.error); return j; };
+  const keepCloud = () => put('cloud', cloud);
+  const unsent = () => cloud && cloud.rev > cloud.sent;
+  function touch(withPics) { if (!cloud) return; cloud.rev++; if (withPics) cloud.picsRev = cloud.rev; clearTimeout(ct); ct = setTimeout(push, 1500); return keepCloud(); }
+  async function push() {
+    if (!cloud || cloud.other || sending || !S.people.length && !S.dishes.length) return;
+    sending = true; const c = cloud, rev = c.rev; let ok;
+    try {
+      const j = await ask(c.url, { do: 'save', phone: c.phone, day: today(), state: JSON.stringify(S), ...(c.picsRev > c.sent && { pics: JSON.stringify(pics) }) });
+      if (c === cloud) { if (j.other) c.other = true; else { Object.assign(c, { sent: rev, at: Date.now(), fresh: j.news }); ok = true; } await keepCloud(); }
+    } catch { }
+    sending = false; const el = $('#cloud'); if (el) el.outerHTML = cloudBox(ui.screen === 'lists');
+    if (ok && unsent()) push();
+  }
+  function cloudBox(full) {
+    if (!cloud) return '';
+    const late = unsent() && Date.now() - cloud.at > 2592e5, at = new Date(cloud.at), when = `${dayLabel(E.iso(at))}, ${at.toTimeString().slice(0, 5)}`;
+    return `<div id="cloud" class="stack">${cloud.other ? '<p class="warn">Another phone saves online now. Changes on this phone are not saved there.</p>' : late ? `<p class="warn">Not saved online since ${when}. Check the internet.</p>` : full ? `<p class="soft">${unsent() ? 'Waiting to save online.' : `Saved online: ${when}`}</p>` : ''}${cloud.fresh && cloud.fresh !== cloud.news && !cloud.other ? '<button class="pill" data-a="news">New dishes are ready</button>' : ''}${full ? '<button class="link" data-a="online">Change the link</button>' : ''}</div>`;
+  }
+  const slow = async f => { if (joining?.busy) return; joining = { ...joining, busy: true }; toast('One moment…'); try { await f(); } catch { toast('No answer from the online copy. Check the link and the internet.'); } joining.busy = false; };
+  const connect = url => slow(async () => {
+    const j = await ask(url, { do: 'look' }), here = S.people.length || S.dishes.length; joining.url = url;
+    if (!j.at) return join(false); if (!here) return join(true);
+    open(top('There is a menu online') + `<p>It was saved ${dayLabel(E.iso(new Date(j.at)))}. Which one do you want to keep?</p><div class="foot"><button class="go" data-a="join" data-v="mine">Keep the menu on this phone</button><button class="pill" data-a="join" data-v="online">Use the online menu here</button><button class="link" data-a="close">Cancel</button></div><p class="soft small mt">The other one is replaced. Only one phone at a time can save online.</p>`);
+  });
+  async function join(online) {
+    const url = joining.url, phone = uid(); let got;
+    if (online) { const j = await ask(url, { do: 'get' }); got = check({ ...JSON.parse(j.state), pics: JSON.parse(j.pics) }); }
+    await ask(url, { do: 'take', phone });
+    cloud = { url, phone, rev: 1, sent: 0, picsRev: 1, at: Date.now() }; await keepCloud();
+    if (got) { incoming = got; await use(); } else { close(); render(); push(); toast('Saving online is on.'); }
+  }
+  const seen = () => { if (incoming.news) { cloud.news = incoming.news; return keepCloud(); } };
   let incoming;
   function check(j) {
     if (j?.app !== 'family-menu' || ![j.people, j.maids, j.dishes].every(Array.isArray)) throw 0;
@@ -309,14 +347,15 @@
       plan: Object.fromEntries(Object.entries(j.plan || {}).filter(([k, x]) => /^\d{4}-\d\d-\d\d-(lunch|dinner)$/.test(k) && x).map(([k, x]) => [k, x.skip ? { skip: true, who: arr(x.who), picks: {} } : { who: arr(x.who), picks: Object.fromEntries(['keto', 'other'].filter(g => x.picks?.[g]).map(g => [g, str(x.picks[g])])) }])),
       settings: { ...b.settings, ...s, lunchTime: hm(s.lunchTime, '14:00'), dinnerTime: hm(s.dinnerTime, '18:30'), restDays: (s.restDays || []).map(Number), fixed: Array.isArray(s.fixed) ? s.fixed : [] } }, pics: p };
   }
-  async function load(file) {
-    try { incoming = check(JSON.parse(await file.text())); } catch { toast('This is not a menu file. Choose the family file or a backup.'); return; }
+  async function load(file, news) {
+    try { incoming = check(JSON.parse(await file.text())); incoming.news = news; } catch { toast('This is not a menu file. Choose the family file or a backup.'); return; }
     if (!S.people.length && !S.dishes.length) return use();
     const n = extra().length, f = changed(), old = incoming.S.history.length, s = (k, t) => `${k} ${t}${k === 1 ? '' : 's'}`;
     const what = [n && s(n, 'new dish').replace('dishs', 'dishes'), f.fix.length && s(f.fix.length, 'better recipe'), f.info.length && `more details for ${f.info.length} dishes`, f.night.length && `${s(f.night.length, 'rice dish').replace('dishs', 'dishes')} now allowed at dinner`].filter(Boolean).join(', ');
-    open(top('Open this file?') + `<p>${what ? `This file has ${what}. ` : 'This file has nothing new. '}${what ? 'Updating keeps your people, ratings, history and plan.' : ''}${f.kept.length ? ` ${s(f.kept.length, 'recipe')} you changed will stay as you wrote ${f.kept.length === 1 ? 'it' : 'them'}.` : ''}</p>
-      <div class="foot">${what ? '<button class="go" data-a="merge">Update dishes, keep my changes</button>' : ''}<button class="pill" data-a="replace">Replace everything</button><button class="link" data-a="close">Cancel</button></div>
-      <p class="soft small mt">Replacing puts the file's lists in place of the ones on this phone. ${old ? 'Your history will be replaced too.' : 'Your history will stay.'}</p>`);
+    if (news && !what) { await seen(); render(); return toast('You already have these dishes.'); }
+    open(top(news ? 'Add the new dishes?' : 'Open this file?') + `<p>${what ? `This file has ${what}. ` : 'This file has nothing new. '}${what ? 'Updating keeps your people, ratings, history and plan.' : ''}${f.kept.length ? ` ${s(f.kept.length, 'recipe')} you changed will stay as you wrote ${f.kept.length === 1 ? 'it' : 'them'}.` : ''}</p>
+      <div class="foot">${what ? '<button class="go" data-a="merge">Update dishes, keep my changes</button>' : ''}${news ? '' : '<button class="pill" data-a="replace">Replace everything</button>'}<button class="link" data-a="close">Cancel</button></div>
+      ${news ? '' : `<p class="soft small mt">Replacing puts the file's lists in place of the ones on this phone. ${old ? 'Your history will be replaced too.' : 'Your history will stay.'}</p>`}`);
   }
   const extra = () => { const ids = new Set([...S.dishes.map(d => d.id), ...(S.settings.removed || [])]), names = new Set(S.dishes.map(d => d.name.toLowerCase().trim())); return incoming.S.dishes.filter(d => !ids.has(d.id) && !names.has(d.name.toLowerCase().trim())); };
   // Dishes already here. fix: the old text was never touched, so it can be corrected. kept: changed on this phone. info: only details are missing. night: rice that may now be dinner.
@@ -337,12 +376,16 @@
     for (const [o, x] of [...f.fix, ...f.info]) { o.serves ||= x.serves; if (x.checked != null) { o.checked = x.checked; o.source = x.source; } }
     for (const x of incoming.S.dishes) { const o = dish(x.id); if (!o) continue; if (x.near) o.near = true; if (x.prev && o.desc === x.prev) o.desc = x.desc; o.rich ??= x.rich; o.pair ??= x.pair; if (x.hidden && !o.hidden && !o.kept && E.isNew(S, o)) o.hidden = x.hidden; }
     for (const d of add) { S.dishes.push(d); d.pics.forEach(p => { if (incoming.pics[p]) pics[p] ??= incoming.pics[p]; }); }
-    close(); clear(); await save(true); render(); if (canSave) toast(`Updated. ${add.length ? add.length + ' new, ' : ''}${f.fix.length} corrected${f.kept.length ? `, ${f.kept.length} of yours kept` : ''}.`);
+    await seen(); close(); clear(); await save(true); render(); if (canSave) toast(`Updated. ${add.length ? add.length + ' new, ' : ''}${f.fix.length} corrected${f.kept.length ? `, ${f.kept.length} of yours kept` : ''}.`);
   }
   async function use() { if (!incoming.S.history.length) { incoming.S.history = S.history; incoming.S.plan = S.plan; } S = incoming.S; pics = incoming.pics; tidy(); close(); fresh(); await save(true); render(); scrollTo(0, 0); if (canSave) toast('Ready. Everything is saved on this phone.'); navigator.storage?.persist?.().catch(() => { }); }
 
   // ---------- taps ----------
   const A = {
+    online: () => open(top('Save online') + `<p>Paste the link of your Google script. Keep it private: anyone who has it can see this menu.</p><div class="stack mt">${inp('link', 'Link', '', 'type="url" autocomplete="off" placeholder="https://script.google.com/…"')}<button class="go" data-a="connect">Connect</button></div>`),
+    connect: () => { const v = val('link'); LINK.test(v) ? connect(v) : toast('The link starts with https://script.google.com and ends with /exec.'); },
+    join: v => slow(() => join(v === 'online')),
+    news: () => slow(async () => { const j = await ask(cloud.url, { do: 'news' }); await load({ text: async () => j.file }, j.news); }),
     nav: v => { if (!sheet.hidden) close(); if (v === 'home' && ui.screen !== 'home') { const t = ui.tab; fresh(); ui.tab = t; } go(v); },
     back: () => { if (sweet()) go('sweets'); else if (ui.screen === 'options' && ui.step > 0) go('options', { step: ui.step - 1 }); else if (ui.screen === 'message' && !ui.wasFixed) go('options', { step: groups().length - 1 }); else if (ui.screen === 'options' && ui.planning) go('days', { planning: false }); else if (ui.screen === 'days') { fresh(); go('home'); } else { const w = ui.wasFixed; ui.wasFixed = false; go(w === 'days' ? 'days' : 'home'); } },
     blank: () => { S = EMPTY(); S.settings.started = true; save(true); fresh(); go('lists'); },
@@ -448,12 +491,14 @@
   });
   // Coming back later: start again, and ask about the last meal.
   let left = Date.now();
-  document.addEventListener('visibilitychange', () => { if (document.hidden) left = Date.now(); else if (Date.now() - left > 72e5 && sheet.hidden) begin(); });
+  document.addEventListener('visibilitychange', () => { if (unsent()) push(); if (document.hidden) left = Date.now(); else if (Date.now() - left > 72e5 && sheet.hidden) begin(); });
+  addEventListener('online', () => { if (unsent()) push(); });
   function begin() { if (!S.people.length && !S.dishes.length && !S.settings.started) { ui = { screen: 'welcome' }; return render(); } const gone = replaced(tidy()); if (gone) { save(); toast(gone); } fresh(); const p = pending(); if (p.length) { ui.screen = 'feedback'; ui.rate = p.map(h => h.id); } render(); scrollTo(0, 0); }
 
   (async () => {
-    let old; try { S = { ...S, ...(await get('state')) }; S.plan ||= {}; S.maids.forEach(m => delete m.phone); pics = await get('pics') || {}; old = await get('ui'); } catch { canSave = false; }
+    let old; try { S = { ...S, ...(await get('state')) }; S.plan ||= {}; S.maids.forEach(m => delete m.phone); pics = await get('pics') || {}; old = await get('ui'); cloud = await get('cloud'); } catch { canSave = false; }
     if (old && Date.now() - old.at < 12e5 && old.who && V[old.screen] && S.people.length) { ui = old; render(); } else begin();
+    push();
     if ('serviceWorker' in navigator && self === top_() && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
   })();
   function top_() { try { return window.top; } catch { return null; } }
