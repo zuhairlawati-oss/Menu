@@ -18,7 +18,7 @@
   const db = () => dbp ||= new Promise((ok, no) => { const r = indexedDB.open('family-menu', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
   const put = async (k, v) => { const d = await db(); return new Promise((ok, no) => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = ok; t.onerror = t.onabort = () => no(t.error); }); };
   const get = async k => { const d = await db(); return new Promise((ok, no) => { const r = d.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }); };
-  const save = async withPics => { try { await put('state', S); if (withPics) await put('pics', pics); await touch(withPics); canSave = true; } catch { canSave = false; toast('This phone did not save the change. Make a backup.'); } };
+  const save = async withPics => { try { await put('state', S); if (withPics) await put('pics', pics); await touch(); canSave = true; } catch { canSave = false; toast('This phone did not save the change. Make a backup.'); } };
   const keepUi = () => put('ui', { ...ui, at: Date.now() }).catch(() => { });
 
   let tt; const toast = m => { const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(tt); tt = setTimeout(() => t.classList.remove('on'), 2600); };
@@ -303,26 +303,34 @@
   // ---------- online copy: a script in the family's own Google Drive (online-copy/Code.gs). Its link is a password, so it is never in this code or in a backup file. ----------
   let cloud, sending, joining, ct;
   const LINK = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
-  const ask = async (url, q) => { const j = await (await fetch(url, { method: 'POST', body: JSON.stringify(q), signal: AbortSignal.timeout(12e4) })).json(); if (!j.ok && !j.other) throw Error(j.error); return j; };
+  const ask = async (url, q, again = true) => { let j; try { j = await (await fetch(url, { method: 'POST', body: JSON.stringify(q), signal: AbortSignal.timeout(6e4) })).json(); } catch (e) { if (again) return ask(url, q, false); throw e; } if (!j.ok && !j.other) throw Error(j.error); return j; };
   const keepCloud = () => put('cloud', cloud);
   const unsent = () => cloud && cloud.rev > cloud.sent;
-  function touch(withPics) { if (!cloud) return; cloud.rev++; if (withPics) cloud.picsRev = cloud.rev; clearTimeout(ct); ct = setTimeout(push, 1500); return keepCloud(); }
+  function touch() { if (!cloud) return; cloud.rev++; clearTimeout(ct); ct = setTimeout(push, 1500); return keepCloud(); }
+  const picsLeft = () => Object.keys(pics).filter(k => !cloud.pics?.includes(k));
+  const showCloud = () => { const el = $('#cloud'); if (el) el.outerHTML = cloudBox(ui.screen === 'lists'); };
+  // The menu goes first, then the pictures in small groups: one big upload does not get through from a phone.
   async function push() {
     if (!cloud || cloud.other || sending || !S.people.length && !S.dishes.length) return;
-    sending = true; const c = cloud, rev = c.rev; let ok;
+    sending = true; const c = cloud, rev = c.rev; let ok; c.pics ||= [];
+    const send = async (q, got) => { const j = await ask(c.url, { ...q, phone: c.phone }); if (c !== cloud) return; if (j.other) c.other = true; else got(j); await keepCloud(); showCloud(); };
     try {
-      const j = await ask(c.url, { do: 'save', phone: c.phone, day: today(), state: JSON.stringify(S), ...(c.picsRev > c.sent && { pics: JSON.stringify(pics) }) });
-      if (c === cloud) { if (j.other) c.other = true; else { Object.assign(c, { sent: rev, at: Date.now(), fresh: j.news }); ok = true; } await keepCloud(); }
+      await send({ do: 'save', day: today(), state: JSON.stringify(S) }, j => Object.assign(c, { sent: rev, at: Date.now(), fresh: j.news }));
+      while (c === cloud && !c.other && picsLeft().length) {
+        const ids = []; let size = 0; for (const k of picsLeft()) { if (ids.length && size + pics[k].length > 4e5) break; ids.push(k); size += pics[k].length; }
+        await send({ do: 'pics', pics: JSON.stringify(Object.fromEntries(ids.map(k => [k, pics[k]]))) }, () => c.pics.push(...ids));
+      }
+      ok = true;
     } catch { }
-    sending = false; const el = $('#cloud'); if (el) el.outerHTML = cloudBox(ui.screen === 'lists');
-    if (ok && unsent()) push();
+    sending = false; showCloud();
+    if (c !== cloud || !c.other && (!ok || unsent())) { clearTimeout(ct); ct = setTimeout(push, ok || c !== cloud ? 0 : 3e4); }
   }
   function cloudBox(full) {
     if (!cloud) return '';
     const late = unsent() && Date.now() - cloud.at > 2592e5, at = new Date(cloud.at), when = `${dayLabel(E.iso(at))}, ${at.toTimeString().slice(0, 5)}`;
-    return `<div id="cloud" class="stack">${cloud.other ? '<p class="warn">Another phone saves online now. Changes on this phone are not saved there.</p>' : late ? `<p class="warn">Not saved online since ${when}. Check the internet.</p>` : full ? `<p class="soft">${unsent() ? 'Waiting to save online.' : `Saved online: ${when}`}</p>` : ''}${cloud.fresh && cloud.fresh !== cloud.news && !cloud.other ? '<button class="pill" data-a="news">New dishes are ready</button>' : ''}${full ? '<button class="link" data-a="online">Change the link</button>' : ''}</div>`;
+    return `<div id="cloud" class="stack">${cloud.other ? '<p class="warn">Another phone saves online now. Changes on this phone are not saved there.</p>' : late ? `<p class="warn">Not saved online since ${when}. Check the internet.</p>` : full ? `<p class="soft">${unsent() ? 'Waiting to save online.' : `Saved online: ${when}`}${!unsent() && picsLeft().length ? `<br>Pictures still to send: ${picsLeft().length}. Keep the app open.` : ''}</p>` : ''}${cloud.fresh && cloud.fresh !== cloud.news && !cloud.other ? '<button class="pill" data-a="news">New dishes are ready</button>' : ''}${full ? '<button class="link" data-a="online">Change the link</button>' : ''}</div>`;
   }
-  const slow = async f => { if (joining?.busy) return; joining = { ...joining, busy: true }; toast('One moment…'); try { await f(); } catch { toast('No answer from the online copy. Check the link and the internet.'); } joining.busy = false; };
+  const slow = async f => { if (joining?.busy) return; joining = { ...joining, busy: true }; toast('One moment…'); try { await f(); } catch (e) { toast(`No answer from the online copy. Check the link and the internet. (${e.message})`); } joining.busy = false; };
   const connect = url => slow(async () => {
     const j = await ask(url, { do: 'look' }), here = S.people.length || S.dishes.length; joining.url = url;
     if (!j.at) return join(false); if (!here) return join(true);
@@ -332,8 +340,8 @@
     const url = joining.url, phone = uid(); let got;
     if (online) { const j = await ask(url, { do: 'get' }); got = check({ ...JSON.parse(j.state), pics: JSON.parse(j.pics) }); }
     await ask(url, { do: 'take', phone });
-    cloud = { url, phone, rev: 1, sent: 0, picsRev: 1, at: Date.now() }; await keepCloud();
-    if (got) { incoming = got; await use(); } else { close(); render(); push(); toast('Saving online is on.'); }
+    cloud = { url, phone, rev: 1, sent: 0, pics: [], at: Date.now() }; await keepCloud();
+    if (got) { incoming = got; await use(); } else { close(); render(); push(); toast('Connected. Saving now…'); }
   }
   const seen = () => { if (incoming.news) { cloud.news = incoming.news; return keepCloud(); } };
   let incoming;
@@ -378,7 +386,7 @@
     for (const d of add) { S.dishes.push(d); d.pics.forEach(p => { if (incoming.pics[p]) pics[p] ??= incoming.pics[p]; }); }
     await seen(); close(); clear(); await save(true); render(); if (canSave) toast(`Updated. ${add.length ? add.length + ' new, ' : ''}${f.fix.length} corrected${f.kept.length ? `, ${f.kept.length} of yours kept` : ''}.`);
   }
-  async function use() { if (!incoming.S.history.length) { incoming.S.history = S.history; incoming.S.plan = S.plan; } S = incoming.S; pics = incoming.pics; tidy(); close(); fresh(); await save(true); render(); scrollTo(0, 0); if (canSave) toast('Ready. Everything is saved on this phone.'); navigator.storage?.persist?.().catch(() => { }); }
+  async function use() { if (!incoming.S.history.length) { incoming.S.history = S.history; incoming.S.plan = S.plan; } S = incoming.S; pics = incoming.pics; if (cloud) cloud.pics = []; tidy(); close(); fresh(); await save(true); render(); scrollTo(0, 0); if (canSave) toast('Ready. Everything is saved on this phone.'); navigator.storage?.persist?.().catch(() => { }); }
 
   // ---------- taps ----------
   const A = {
